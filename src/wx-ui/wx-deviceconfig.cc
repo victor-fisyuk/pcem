@@ -247,6 +247,7 @@ void deviceconfig_open(void *hwnd, device_t *device) {
                         sizer->Add(comboSizer, 1, wxEXPAND, 5);
                         wxComboBox *cb = new wxComboBox(&dialog, id++);
                         cb->SetEditable(false);
+                        cb->SetMinSize(wxSize(250, -1));
                         comboSizer->Add(cb, 1, wxALL, 5);
                         break;
                 }
