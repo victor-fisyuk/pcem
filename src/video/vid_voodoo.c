@@ -20,6 +20,7 @@
 #include "vid_voodoo_regs.h"
 #include "vid_voodoo_render.h"
 #include "vid_voodoo_texture.h"
+#include "vid_voodoo_trace.h"
 #include "viewer.h"
 
 rgba8_t rgb332[0x100], ai44[0x100], rgb565[0x10000], argb1555[0x10000], argb4444[0x10000], ai88[0x10000];
@@ -131,7 +132,9 @@ static uint16_t voodoo_readw(uint32_t addr, void *p) {
                 voodoo_wait_for_render_thread_idle(voodoo);
                 voodoo->flush = 0;
 
-                return voodoo_fb_readw(addr, voodoo);
+                data = voodoo_fb_readw(addr, voodoo);
+                voodoo_trace_read(addr, data, 0x0000ffff);
+                return data;
         }
 
         return 0xffff;
@@ -342,6 +345,8 @@ static uint32_t voodoo_readl(uint32_t addr, void *p) {
                         temp = 0xffffffff;
                 }
 
+        voodoo_trace_read(addr, temp, 0xffffffff);
+
         return temp;
 }
 
@@ -349,6 +354,8 @@ static void voodoo_writew(uint32_t addr, uint16_t val, void *p) {
         voodoo_t *voodoo = (voodoo_t *)p;
         voodoo->wr_count++;
         addr &= 0xffffff;
+
+        voodoo_trace_write(addr, val, 0x0000ffff);
 
         cycles -= voodoo->write_time;
 
@@ -362,6 +369,8 @@ static void voodoo_writel(uint32_t addr, uint32_t val, void *p) {
         voodoo->wr_count++;
 
         addr &= 0xffffff;
+
+        voodoo_trace_write(addr, val, 0xffffffff);
 
         if (addr == voodoo->last_write_addr + 4)
                 cycles -= voodoo->burst_time;
@@ -467,6 +476,7 @@ static void voodoo_writel(uint32_t addr, uint32_t val, void *p) {
                                         voodoo->disp_buffer = 0;
                                         voodoo->draw_buffer = 1;
                                         voodoo_recalc(voodoo);
+                                        voodoo_trace_reset();
                                         voodoo->front_offset = voodoo->params.front_offset;
                                 }
                         }
@@ -1222,6 +1232,8 @@ void voodoo_card_close(voodoo_t *voodoo) {
         FILE *f;
 #endif
         int c;
+
+        voodoo_trace_close();
 
 #ifndef RELEASE_BUILD
         if (voodoo->tex_mem[0]) {

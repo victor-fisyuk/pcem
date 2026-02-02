@@ -55,6 +55,7 @@
 #include "sound_ssi2001.h"
 #include "timer.h"
 #include "vid_voodoo.h"
+#include "vid_voodoo_trace.h"
 #include "video.h"
 #include "amstrad.h"
 #include "hdd.h"
@@ -203,7 +204,10 @@ void initpc(int argc, char *argv[]) {
                         printf("--fullscreen      - start in fullscreen mode\n");
                         printf("--load_drive_a file.img - load drive A: with the given disc image\n");
                         printf("--load_drive_b file.img - load drive B: with the given disc image\n");
+                        printf("--voodoo_trace    - enable Voodoo hardware tracing\n");
                         exit(-1);
+                } else if (!strcasecmp(argv[c], "--voodoo_trace")) {
+                        voodoo_trace_enabled = 1;
                 } else if (!strcasecmp(argv[c], "--fullscreen")) {
                         start_in_fullscreen = 1;
                 } else if (!strcasecmp(argv[c], "--config")) {
