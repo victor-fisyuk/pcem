@@ -21,6 +21,7 @@
 #include "vid_voodoo_render.h"
 #include "vid_voodoo_texture.h"
 #include "vid_voodoo_trace.h"
+#include "vid_voodoo_fpga_bridge.h"
 #include "viewer.h"
 
 rgba8_t rgb332[0x100], ai44[0x100], rgb565[0x10000], argb1555[0x10000], argb4444[0x10000], ai88[0x10000];
@@ -106,8 +107,15 @@ void voodoo_recalc(voodoo_t *voodoo) {
 }
 
 static uint16_t voodoo_readw(uint32_t addr, void *p) {
-        voodoo_t *voodoo = (voodoo_t *)p;
+        voodoo_t *voodoo;
+        uint16_t data;
 
+        /* Check if this is an FPGA bridge instance */
+        if (voodoo_fpga_bridge_is_instance(p)) {
+                return voodoo_fpga_bridge_readw(addr, p);
+        }
+
+        voodoo = (voodoo_t *)p;
         addr &= 0xffffff;
 
         cycles -= voodoo->read_time;
@@ -141,9 +149,16 @@ static uint16_t voodoo_readw(uint32_t addr, void *p) {
 }
 
 static uint32_t voodoo_readl(uint32_t addr, void *p) {
-        voodoo_t *voodoo = (voodoo_t *)p;
+        voodoo_t *voodoo;
         uint32_t temp;
         int fifo_size;
+
+        /* Check if this is an FPGA bridge instance */
+        if (voodoo_fpga_bridge_is_instance(p)) {
+                return voodoo_fpga_bridge_readl(addr, p);
+        }
+
+        voodoo = (voodoo_t *)p;
         voodoo->rd_count++;
         addr &= 0xffffff;
 
@@ -351,7 +366,15 @@ static uint32_t voodoo_readl(uint32_t addr, void *p) {
 }
 
 static void voodoo_writew(uint32_t addr, uint16_t val, void *p) {
-        voodoo_t *voodoo = (voodoo_t *)p;
+        voodoo_t *voodoo;
+
+        /* Check if this is an FPGA bridge instance */
+        if (voodoo_fpga_bridge_is_instance(p)) {
+                voodoo_fpga_bridge_writew(addr, val, p);
+                return;
+        }
+
+        voodoo = (voodoo_t *)p;
         voodoo->wr_count++;
         addr &= 0xffffff;
 
@@ -364,7 +387,15 @@ static void voodoo_writew(uint32_t addr, uint16_t val, void *p) {
 }
 
 static void voodoo_writel(uint32_t addr, uint32_t val, void *p) {
-        voodoo_t *voodoo = (voodoo_t *)p;
+        voodoo_t *voodoo;
+
+        /* Check if this is an FPGA bridge instance */
+        if (voodoo_fpga_bridge_is_instance(p)) {
+                voodoo_fpga_bridge_writel(addr, val, p);
+                return;
+        }
+
+        voodoo = (voodoo_t *)p;
 
         voodoo->wr_count++;
 
@@ -792,8 +823,17 @@ void voodoo_pci_write(int func, int addr, uint8_t val, void *p) {
 }
 
 static void voodoo_add_status_info(char *s, int max_len, void *p) {
-        voodoo_set_t *voodoo_set = (voodoo_set_t *)p;
-        voodoo_t *voodoo = voodoo_set->voodoos[0];
+        voodoo_set_t *voodoo_set;
+        voodoo_t *voodoo;
+
+        /* FPGA bridge mode - call bridge-specific status function */
+        if (voodoo_fpga_bridge_is_instance(p)) {
+                voodoo_fpga_bridge_add_status_info(s, max_len, p);
+                return;
+        }
+
+        voodoo_set = (voodoo_set_t *)p;
+        voodoo = voodoo_set->voodoos[0];
         voodoo_t *voodoo_slave = voodoo_set->voodoos[1];
         char temps[512], temps2[256];
         int pixel_count_current[4];
@@ -893,8 +933,13 @@ static void voodoo_add_status_info(char *s, int max_len, void *p) {
 }
 
 static void voodoo_speed_changed(void *p) {
-        voodoo_set_t *voodoo_set = (voodoo_set_t *)p;
+        voodoo_set_t *voodoo_set;
 
+        /* FPGA bridge mode - no speed adjustment needed */
+        if (voodoo_fpga_bridge_is_instance(p))
+                return;
+
+        voodoo_set = (voodoo_set_t *)p;
         voodoo_pixelclock_update(voodoo_set->voodoos[0]);
         voodoo_set->voodoos[0]->read_time = pci_nonburst_time + pci_burst_time * ((voodoo_set->voodoos[0]->fbiInit4 & 1) ? 2 : 1);
         voodoo_set->voodoos[0]->write_time =
@@ -1173,12 +1218,19 @@ void *voodoo_2d3d_card_init(int type) {
 }
 
 void *voodoo_init() {
-        voodoo_set_t *voodoo_set = malloc(sizeof(voodoo_set_t));
+        voodoo_set_t *voodoo_set;
         uint32_t tmuConfig = 1;
         int type;
-        memset(voodoo_set, 0, sizeof(voodoo_set_t));
 
         type = device_get_config_int("type");
+
+        /* FPGA Bridge mode - completely separate code path */
+        if (type == VOODOO_FPGA_BRIDGE) {
+                return voodoo_fpga_bridge_init();
+        }
+
+        voodoo_set = malloc(sizeof(voodoo_set_t));
+        memset(voodoo_set, 0, sizeof(voodoo_set_t));
 
         voodoo_set->nr_cards = device_get_config_int("sli") ? 2 : 1;
         voodoo_set->voodoos[0] = voodoo_card_init();
@@ -1282,7 +1334,15 @@ void voodoo_card_close(voodoo_t *voodoo) {
 }
 
 void voodoo_close(void *p) {
-        voodoo_set_t *voodoo_set = (voodoo_set_t *)p;
+        voodoo_set_t *voodoo_set;
+
+        /* Check if this is an FPGA bridge instance */
+        if (voodoo_fpga_bridge_is_instance(p)) {
+                voodoo_fpga_bridge_close(p);
+                return;
+        }
+
+        voodoo_set = (voodoo_set_t *)p;
 
         if (voodoo_set->nr_cards == 2)
                 voodoo_card_close(voodoo_set->voodoos[1]);
@@ -1298,6 +1358,7 @@ static device_config_t voodoo_config[] = {
          .selection = {{.description = "Voodoo Graphics", .value = VOODOO_1},
                        {.description = "Obsidian SB50 + Amethyst (2 TMUs)", .value = VOODOO_SB50},
                        {.description = "Voodoo 2", .value = VOODOO_2},
+                       {.description = "Voodoo FPGA Bridge", .value = VOODOO_FPGA_BRIDGE},
                        {.description = ""}},
          .default_int = 0},
         {.name = "framebuffer_memory",

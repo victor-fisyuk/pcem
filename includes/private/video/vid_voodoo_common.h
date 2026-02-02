@@ -18,7 +18,7 @@
 
 #define TEX_CACHE_MAX 64
 
-enum { VOODOO_1 = 0, VOODOO_SB50, VOODOO_2, VOODOO_BANSHEE, VOODOO_3 };
+enum { VOODOO_1 = 0, VOODOO_SB50, VOODOO_2, VOODOO_BANSHEE, VOODOO_3, VOODOO_FPGA_BRIDGE };
 
 typedef union int_float {
         uint32_t i;

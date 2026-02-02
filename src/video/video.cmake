@@ -57,6 +57,7 @@ set(PCEM_PRIVATE_API ${PCEM_PRIVATE_API}
         ${CMAKE_SOURCE_DIR}/includes/private/video/vid_voodoo_setup.h
         ${CMAKE_SOURCE_DIR}/includes/private/video/vid_voodoo_texture.h
         ${CMAKE_SOURCE_DIR}/includes/private/video/vid_voodoo_trace.h
+        ${CMAKE_SOURCE_DIR}/includes/private/video/vid_voodoo_fpga_bridge.h
         ${CMAKE_SOURCE_DIR}/includes/private/video/vid_wy700.h
         ${CMAKE_SOURCE_DIR}/includes/private/video/vid_ati18800.h
         ${CMAKE_SOURCE_DIR}/includes/private/video/vid_ati28800.h
@@ -140,6 +141,7 @@ set(PCEM_SRC ${PCEM_SRC}
         video/vid_voodoo_setup.c
         video/vid_voodoo_texture.c
         video/vid_voodoo_trace.c
+        video/vid_voodoo_fpga_bridge.c
         video/vid_wy700.c
         video/video.c
         )
