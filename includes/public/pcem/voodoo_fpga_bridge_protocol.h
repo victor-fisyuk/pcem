@@ -22,11 +22,13 @@
 #define CMD_NOP      0x00
 
 // Direct PCI request types (immediate, not buffered)
-#define PCI_REQ_IDLE     0x00
-#define PCI_REQ_WRITE32  0x01
-#define PCI_REQ_WRITE16  0x02
-#define PCI_REQ_READ32   0x03
-#define PCI_REQ_READ16   0x04
+#define PCI_REQ_IDLE          0x00
+#define PCI_REQ_WRITE32       0x01
+#define PCI_REQ_WRITE16       0x02
+#define PCI_REQ_READ32        0x03
+#define PCI_REQ_READ16        0x04
+#define PCI_REQ_CONFIG_READ   0x05  // PCI config space read (byte)
+#define PCI_REQ_CONFIG_WRITE  0x06  // PCI config space write (byte)
 
 // Magic number for validation
 #define VOODOO_FPGA_BRIDGE_CHANNEL_MAGIC 0x564F4F44  // "VOOD"
@@ -74,8 +76,11 @@ struct voodoo_fpga_bridge_channel_t {
     std::atomic<uint32_t> pci_addr;           // PCI address
     std::atomic<uint32_t> pci_wdata;          // Write data
     std::atomic<uint32_t> pci_rdata;          // Read data (response)
-    std::atomic<uint32_t> pci_request;        // 0=idle, 1=write32, 2=write16, 3=read32, 4=read16
+    std::atomic<uint32_t> pci_request;        // 0=idle, 1-4=memory, 5=cfg_read, 6=cfg_write
     std::atomic<uint32_t> pci_done;           // 1=transaction complete
+
+    // PCI config space access (for CONFIG_READ/CONFIG_WRITE requests)
+    std::atomic<uint32_t> pci_cfg_addr;       // Config register address (8-bit, in low byte)
 };
 
 // Helper macros for ring buffer operations
@@ -141,8 +146,11 @@ typedef struct {
     _Atomic uint32_t pci_addr;           // PCI address
     _Atomic uint32_t pci_wdata;          // Write data
     _Atomic uint32_t pci_rdata;          // Read data (response)
-    _Atomic uint32_t pci_request;        // 0=idle, 1=write32, 2=write16, 3=read32, 4=read16
+    _Atomic uint32_t pci_request;        // 0=idle, 1-4=memory, 5=cfg_read, 6=cfg_write
     _Atomic uint32_t pci_done;           // 1=transaction complete
+
+    // PCI config space access (for CONFIG_READ/CONFIG_WRITE requests)
+    _Atomic uint32_t pci_cfg_addr;       // Config register address (8-bit, in low byte)
 } voodoo_fpga_bridge_channel_t;
 
 // Helper macros for ring buffer operations

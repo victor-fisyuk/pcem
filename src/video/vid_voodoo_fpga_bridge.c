@@ -58,18 +58,18 @@ typedef struct voodoo_fpga_bridge_internal_t {
         voodoo_fpga_bridge_channel_t *channel;   /* Channel pointer */
         int channel_fd;              /* Shared memory file descriptor */
 
-        /* PCI configuration */
-        uint32_t pci_addr;       /* PCI base address (BAR0) */
-        int pci_enable;          /* Memory space access enabled */
+        /* Memory mapping (enabled/disabled based on PCI config from RTL) */
         mem_mapping_t mapping;   /* Memory mapping for MMIO */
 
-        /* initEnable register (PCI config 0x40-0x43) */
-        uint32_t initEnable;
+        /* Cached PCI config values from RTL (for memory mapping control) */
+        uint32_t pci_addr;       /* Cached memBaseAddr from RTL */
+        int pci_enable;          /* Cached pci_enable from RTL */
 
-        /* DAC state for detection emulation */
-        uint8_t dac_reg;         /* Selected DAC register (from dacData[10:8]) */
-        uint8_t dac_data[8];     /* DAC register data */
-        uint8_t dac_readdata;    /* Data returned on fbiInit2 read when remapped */
+        /* DAC detection is now handled by RTL (register_file.sv) */
+        /* The RTL implements:
+         *   - dacData write handling with manufacturer ID detection
+         *   - fbiInit2 read remap when initEnable[2] is set
+         * See rtl/register_file.sv SST_dacData case and fbiInit2 read logic */
 
         /* Cached status register (updated on each read) */
         uint32_t last_status;
@@ -214,74 +214,77 @@ int voodoo_fpga_bridge_is_instance(void *p) {
         return (bridge->magic == VOODOO_FPGA_BRIDGE_MAGIC);
 }
 
-/* PCI configuration space read */
+/* Wait for testbench to connect with timeout. Returns 1 on success, 0 on timeout. */
+static int wait_for_testbench(voodoo_fpga_bridge_internal_t *bridge) {
+        int timeout_ms = 30000;  /* 30 second timeout */
+        while (!bridge->channel || !atomic_load(&bridge->channel->testbench_connected)) {
+                if (--timeout_ms <= 0)
+                        return 0;
+                usleep(1000);  /* 1ms */
+        }
+        return 1;
+}
+
+/* Direct PCI config transaction - forwards to RTL via shared memory */
+static uint8_t pci_config_transaction(voodoo_fpga_bridge_channel_t *channel, uint8_t cfg_addr,
+                                      uint8_t wdata, int is_write) {
+        /* Set up request */
+        atomic_store(&channel->pci_cfg_addr, cfg_addr);
+        atomic_store(&channel->pci_wdata, wdata);
+        atomic_store(&channel->pci_done, 0);
+        atomic_thread_fence(memory_order_release);
+        atomic_store(&channel->pci_request, is_write ? PCI_REQ_CONFIG_WRITE : PCI_REQ_CONFIG_READ);
+
+        /* Wait for testbench to complete */
+        while (!atomic_load(&channel->pci_done)) {
+                usleep(1);
+        }
+        atomic_thread_fence(memory_order_acquire);  /* Ensure pci_rdata is visible */
+
+        return (uint8_t)(atomic_load(&channel->pci_rdata) & 0xff);
+}
+
+/* PCI configuration space read - forwards to RTL */
 uint8_t voodoo_fpga_bridge_pci_read(int func, int addr, void *p) {
         voodoo_fpga_bridge_internal_t *bridge = (voodoo_fpga_bridge_internal_t *)p;
 
         if (func)
                 return 0xff;
 
-        switch (addr) {
-        case 0x00: return VOODOO_VENDOR_ID & 0xff;
-        case 0x01: return VOODOO_VENDOR_ID >> 8;
-        case 0x02: return VOODOO_DEVICE_ID & 0xff;
-        case 0x03: return VOODOO_DEVICE_ID >> 8;
-        case 0x04: return bridge->pci_enable ? 0x02 : 0x00;  /* Command: memory space enable */
-        case 0x05: return 0x00;
-        case 0x06: return 0x80;  /* Status: fast back-to-back capable */
-        case 0x07: return 0x00;
-        case 0x08: return 0x02;  /* Revision ID */
-        case 0x09: return 0x00;  /* Programming interface */
-        case 0x0a: return 0x00;  /* Subclass: VGA compatible */
-        case 0x0b: return 0x04;  /* Class: multimedia */
-        case 0x10: return bridge->pci_addr & 0xff;
-        case 0x11: return (bridge->pci_addr >> 8) & 0xff;
-        case 0x12: return (bridge->pci_addr >> 16) & 0xff;
-        case 0x13: return (bridge->pci_addr >> 24) & 0xff;
-        /* initEnable register (0x40-0x43) - required for DAC detection */
-        case 0x40: return bridge->initEnable & 0xff;
-        case 0x41: return (bridge->initEnable >> 8) & 0xff;
-        case 0x42: return (bridge->initEnable >> 16) & 0xff;
-        case 0x43: return (bridge->initEnable >> 24) & 0xff;
-        default: return 0x00;
+        if (!wait_for_testbench(bridge)) {
+                debug_log_write("pci_read: timeout waiting for testbench, addr=0x%02x\n", addr);
+                return 0xff;
         }
+
+        return pci_config_transaction(bridge->channel, (uint8_t)addr, 0, 0);
 }
 
-/* PCI configuration space write */
+/* PCI configuration space write - forwards to RTL */
 void voodoo_fpga_bridge_pci_write(int func, int addr, uint8_t val, void *p) {
         voodoo_fpga_bridge_internal_t *bridge = (voodoo_fpga_bridge_internal_t *)p;
 
         if (func)
                 return;
 
+        if (!wait_for_testbench(bridge)) {
+                debug_log_write("pci_write: timeout waiting for testbench, addr=0x%02x val=0x%02x\n", addr, val);
+                return;
+        }
+
+        pci_config_transaction(bridge->channel, (uint8_t)addr, val, 1);
+        debug_log_write("pci_config_write: addr=0x%02x val=0x%02x\n", addr, val);
+
+        /* Update local cache and memory mapping based on what we just wrote */
         switch (addr) {
-        case 0x04:
-                bridge->pci_enable = val & 0x02;
-                printf("FPGA Bridge: PCI command write 0x%02x (enable=%d)\n", val, bridge->pci_enable ? 1 : 0);
+        case 0x04:  /* Command register - bit 1 = memory space enable */
+                bridge->pci_enable = (val & 0x02) ? 1 : 0;
+                printf("FPGA Bridge: PCI enable=%d\n", bridge->pci_enable);
                 voodoo_fpga_bridge_recalc_mapping(bridge);
                 break;
-        /* BAR0: Only top byte (0x13) is writable - Voodoo uses 16MB aligned region */
-        case 0x13:
-                bridge->pci_addr = val << 24;  /* Replace entire address, like real voodoo */
-                printf("FPGA Bridge: PCI BAR set to 0x%08x\n", bridge->pci_addr);
+        case 0x13:  /* BAR0 high byte - sets 16MB-aligned base address */
+                bridge->pci_addr = val << 24;
+                printf("FPGA Bridge: PCI addr=0x%08x\n", bridge->pci_addr);
                 voodoo_fpga_bridge_recalc_mapping(bridge);
-                break;
-        /* initEnable register (0x40-0x43) - required for DAC detection */
-        case 0x40:
-                bridge->initEnable = (bridge->initEnable & ~0x000000ff) | val;
-                debug_log_write("initEnable[0x40] write: 0x%02x -> 0x%08x\n", val, bridge->initEnable);
-                break;
-        case 0x41:
-                bridge->initEnable = (bridge->initEnable & ~0x0000ff00) | (val << 8);
-                debug_log_write("initEnable[0x41] write: 0x%02x -> 0x%08x\n", val, bridge->initEnable);
-                break;
-        case 0x42:
-                bridge->initEnable = (bridge->initEnable & ~0x00ff0000) | (val << 16);
-                debug_log_write("initEnable[0x42] write: 0x%02x -> 0x%08x\n", val, bridge->initEnable);
-                break;
-        case 0x43:
-                bridge->initEnable = (bridge->initEnable & ~0xff000000) | (val << 24);
-                debug_log_write("initEnable[0x43] write: 0x%02x -> 0x%08x\n", val, bridge->initEnable);
                 break;
         }
 }
@@ -340,6 +343,7 @@ static uint32_t pci_direct_transaction(voodoo_fpga_bridge_channel_t *channel, ui
         while (!atomic_load(&channel->pci_done)) {
                 usleep(1);
         }
+        atomic_thread_fence(memory_order_acquire);  /* Ensure pci_rdata is visible */
 
         return atomic_load(&channel->pci_rdata);
 }
@@ -352,38 +356,8 @@ void voodoo_fpga_bridge_writel(uint32_t addr, uint32_t val, void *p) {
 
         addr &= 0xffffff;
 
-        /* Handle dacData (0x22c) writes locally for DAC detection emulation
-         * Based on PCEm vid_voodoo.c SST_dacData handling */
-        if ((addr & 0xfff) == SST_DACDATA) {
-                bridge->dac_reg = (val >> 8) & 7;
-                bridge->dac_readdata = 0xff;
-                if (val & 0x800) {
-                        /* DAC read operation */
-                        if (bridge->dac_reg == 5) {
-                                /* Manufacturer ID check - return ICS DAC values */
-                                switch (bridge->dac_data[7]) {
-                                case 0x01:
-                                        bridge->dac_readdata = 0x55;  /* ICS DAC ID */
-                                        break;
-                                case 0x07:
-                                        bridge->dac_readdata = 0x71;  /* ICS variant */
-                                        break;
-                                case 0x0b:
-                                        bridge->dac_readdata = 0x79;  /* ICS variant */
-                                        break;
-                                }
-                        } else {
-                                bridge->dac_readdata = bridge->dac_data[bridge->dac_reg & 7];
-                        }
-                        debug_log_write("DAC read: reg=%d, data[7]=0x%02x -> readdata=0x%02x\n",
-                                        bridge->dac_reg, bridge->dac_data[7], bridge->dac_readdata);
-                } else {
-                        /* DAC write operation */
-                        bridge->dac_data[bridge->dac_reg] = val & 0xff;
-                        debug_log_write("DAC write: reg=%d <- 0x%02x\n", bridge->dac_reg, val & 0xff);
-                }
-                /* Still forward to RTL */
-        }
+        /* DAC detection is now handled by RTL - dacData writes go directly to RTL
+         * which implements manufacturer ID detection and fbiInit2 read remap */
 
         /* Wait for testbench to connect before sending commands */
         if (!atomic_load(&bridge->channel->testbench_connected)) {
@@ -439,14 +413,8 @@ uint32_t voodoo_fpga_bridge_readl(uint32_t addr, void *p) {
 
         addr &= 0xffffff;
 
-        /* Handle fbiInit2 (0x218) reads with DAC remap enabled
-         * When initEnable bit 2 is set, fbiInit2 returns DAC read data
-         * Based on PCEm vid_voodoo.c SST_fbiInit2 handling */
-        if ((addr & 0xfff) == SST_FBIINIT2 && (bridge->initEnable & 0x04)) {
-                debug_log_write("fbiInit2 read with DAC remap: returning dac_readdata=0x%02x\n",
-                                bridge->dac_readdata);
-                return bridge->dac_readdata;
-        }
+        /* fbiInit2 read with DAC remap is now handled by RTL (register_file.sv)
+         * RTL returns dac_readdata when initEnable[2] is set */
 
         /* Wait for testbench to connect before sending commands */
         if (!atomic_load(&bridge->channel->testbench_connected)) {
@@ -544,6 +512,7 @@ void voodoo_fpga_bridge_add_status_info(char *s, int max_len, void *p) {
         int fbi_busy = (st >> 7) & 1;
         int trex_busy = (st >> 8) & 1;
         int sst_busy = (st >> 9) & 1;
+        int disp_buffer = (st >> 10) & 3;
         int mem_fifo = (st >> 12) & 0xffff;
         int swaps = (st >> 28) & 7;
 
@@ -552,13 +521,13 @@ void voodoo_fpga_bridge_add_status_info(char *s, int max_len, void *p) {
                 "  Ring buffer: %u used, %u free\n"
                 "  RTL Status: 0x%08X\n"
                 "    PCI FIFO free: %d, Mem FIFO free: %d, Swaps: %d\n"
-                "    V-Retrace: %d, FBI: %d, TMU: %d, SST-1: %d\n"
+                "    V-Retrace: %d, FBI: %d, TMU: %d, SST-1: %d, Displayed buffer: %d\n"
                 "  %llu writes/sec, %llu reads/sec, %llu status reads/sec\n",
                 tb_connected ? "Connected" : "Waiting...",
                 ring_entries, ring_free,
                 st,
                 pci_fifo, mem_fifo, swaps,
-                v_retrace, fbi_busy, trex_busy, sst_busy,
+                v_retrace, fbi_busy, trex_busy, sst_busy, disp_buffer,
                 (unsigned long long)bridge->wr_count,
                 (unsigned long long)bridge->rd_count,
                 (unsigned long long)bridge->status_reads);
